@@ -26,10 +26,8 @@ type task struct {
 	Cmd                 []string      `json:"cmd"`
 	Duration            time.Duration `json:"duration,omitempty"`
 	ResourceRequirement struct {
-		RequiredProcessCPU    float64 `json:"required_process_cpu,omitempty"`
-		RequiredProcessMemory float64 `json:"required_process_memory,omitempty"`
-		RequiredSystemCPU     float64 `json:"required_system_cpu"`
-		RequiredSystemMemory  float64 `json:"required_system_memory"`
+		CPUCores    float64 `json:"cpu_cores"`
+		MemoryBytes float64 `json:"memory_bytes"`
 	} `json:"resource_requirement"`
 }
 
@@ -76,16 +74,16 @@ func run() error {
 	if len(t.Cmd) == 0 {
 		return errors.New("command cannot be empty")
 	}
-	cpu, err := promptFloat(in, "Required system CPU (cores)", "0.5")
+	cpu, err := promptFloat(in, "CPU (cores)", "0.5")
 	if err != nil {
 		return err
 	}
-	mem, err := promptFloat(in, "Required system memory (bytes)", "52428800")
+	mem, err := promptFloat(in, "Memory (bytes)", "52428800")
 	if err != nil {
 		return err
 	}
-	t.ResourceRequirement.RequiredSystemCPU = cpu
-	t.ResourceRequirement.RequiredSystemMemory = mem
+	t.ResourceRequirement.CPUCores = cpu
+	t.ResourceRequirement.MemoryBytes = mem
 
 	body, err := json.Marshal(t)
 	if err != nil {

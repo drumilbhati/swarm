@@ -10,9 +10,8 @@ type DecisionEngine interface {
 	UpdateTelemetry(stats telemetry.UsageStats)
 
 	// Called by Connection loop
-	canFit(task executor.Task) bool
+	Capacity() Capacity
 
 	// Called by Executor
-	Submit(task executor.Task, executor executor.Executor)
-	taskFinished()
+	Submit(task executor.Task, executor executor.Executor, done func(executor.Result, error)) bool
 }

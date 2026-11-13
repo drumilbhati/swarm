@@ -2,6 +2,8 @@ package coordinator
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"sync"
@@ -27,8 +29,8 @@ type TaskResult struct {
 
 func (ot OrbTask) Point() orb.Point {
 	return orb.Point{
-		ot.Task.ResourceRequirement.RequiredSystemCPU,
-		ot.Task.ResourceRequirement.RequiredSystemMemory,
+		ot.Task.ResourceRequirement.CPU(),
+		ot.Task.ResourceRequirement.Memory(),
 	}
 }
 
@@ -96,7 +98,16 @@ func (c *Coordinator) MatchTask(workerHeadroom connection.Headroom, workerId str
 		K = val
 	}
 
-	queryPoint := orb.Point{workerHeadroom.AvailableSystemCPU, workerHeadroom.AvailableSystemMemory}
+	cpu, memory := workerHeadroom.AvailableCPUCores, workerHeadroom.AvailableMemoryBytes
+	if workerHeadroom.CapacityVersion == 0 {
+		cpu, memory = workerHeadroom.AvailableSystemCPU, workerHeadroom.AvailableSystemMemory
+	} else if workerHeadroom.AvailableTaskSlots <= 0 {
+		return executor.Task{}, false
+	}
+	if cpu < 0 || memory < 0 || math.IsNaN(cpu) || math.IsNaN(memory) || math.IsInf(cpu, 0) || math.IsInf(memory, 0) {
+		return executor.Task{}, false
+	}
+	queryPoint := orb.Point{cpu, memory}
 
 	// search in quadtree to find valid matchess
 	matches := c.tree.KNearestMatching(
@@ -105,13 +116,7 @@ func (c *Coordinator) MatchTask(workerHeadroom connection.Headroom, workerId str
 		K,
 		func(p orb.Pointer) bool {
 			ot := p.(OrbTask)
-			systemFit := ot.Task.ResourceRequirement.RequiredSystemCPU <= workerHeadroom.AvailableSystemCPU &&
-				ot.Task.ResourceRequirement.RequiredSystemMemory <= workerHeadroom.AvailableSystemMemory
-
-			processFit := ot.Task.ResourceRequirement.RequiredProcessCPU <= workerHeadroom.AvailableProcessCPU &&
-				ot.Task.ResourceRequirement.RequiredProcessMemory <= workerHeadroom.AvailableProcessMemory
-
-			return systemFit && processFit
+			return ot.Task.ResourceRequirement.CPU() <= cpu && ot.Task.ResourceRequirement.Memory() <= memory
 		},
 	)
 	if len(matches) == 0 {
@@ -121,8 +126,7 @@ func (c *Coordinator) MatchTask(workerHeadroom connection.Headroom, workerId str
 	var bestTask *OrbTask
 	for _, ptr := range matches {
 		ot := ptr.(OrbTask)
-		if ot.Task.ResourceRequirement.RequiredProcessCPU <= workerHeadroom.AvailableProcessCPU &&
-			ot.Task.ResourceRequirement.RequiredProcessMemory <= workerHeadroom.AvailableProcessMemory {
+		if ot.Task.ResourceRequirement.CPU() <= cpu && ot.Task.ResourceRequirement.Memory() <= memory {
 			// select the oldest timestamp to prevent starvation
 			if bestTask == nil || ot.SubmittedAt.Before(bestTask.SubmittedAt) {
 				bestTask = &ot
@@ -165,6 +169,9 @@ func (c *Coordinator) CompleteTask(workerID, taskID string) {
 }
 
 func (c *Coordinator) SubmitTask(task executor.Task) error {
+	if !task.ResourceRequirement.Valid() {
+		return fmt.Errorf("invalid resource requirements")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -173,6 +180,23 @@ func (c *Coordinator) SubmitTask(task executor.Task) error {
 		SubmittedAt: time.Now(),
 	})
 	return err
+}
+
+// ReleaseTask is idempotent: only an assignment owned by this worker is requeued.
+func (c *Coordinator) ReleaseTask(worker, taskID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, task := range c.workerTasks[worker] {
+		if task.ID != taskID {
+			continue
+		}
+		if err := c.tree.Add(OrbTask{Task: task, SubmittedAt: time.Now()}); err != nil {
+			return err
+		}
+		c.workerTasks[worker] = append(c.workerTasks[worker][:i], c.workerTasks[worker][i+1:]...)
+		return nil
+	}
+	return nil
 }
 
 func (c *Coordinator) EvictDeadWorkers(timeout time.Duration) []string {

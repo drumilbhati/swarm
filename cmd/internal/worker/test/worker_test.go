@@ -68,8 +68,8 @@ func TestWorkerPipeline_Integration(t *testing.T) {
 	}
 
 	// Assert that active task counter incremented immediately
-	if engine.ActiveTasks != 1 {
-		t.Errorf("Expected ActiveTasks to be 1, got %d", engine.ActiveTasks)
+	if engine.Capacity().Slots != 1 {
+		t.Errorf("Expected one remaining slot, got %d", engine.Capacity().Slots)
 	}
 
 	// Wait for the mock executor to receive the task execution signal
@@ -85,14 +85,14 @@ func TestWorkerPipeline_Integration(t *testing.T) {
 	success := false
 	for i := 0; i < 20; i++ {
 		time.Sleep(20 * time.Millisecond)
-		if engine.ActiveTasks == 0 {
+		if engine.Capacity().Slots == engine.ConcurrencyLimit {
 			success = true
 			break
 		}
 	}
 
 	if !success {
-		t.Errorf("Expected ActiveTasks to return to 0, got %d", engine.ActiveTasks)
+		t.Errorf("Expected all slots to be released, got %d", engine.Capacity().Slots)
 	}
 }
 

@@ -13,6 +13,19 @@ type Controller struct {
 	coordinator *Coordinator
 }
 
+func (c *Controller) ReleaseTask(w http.ResponseWriter, r *http.Request) {
+	worker := r.Header.Get("X-Worker-ID")
+	if worker == "" {
+		http.Error(w, "missing worker ID", http.StatusBadRequest)
+		return
+	}
+	if err := c.coordinator.ReleaseTask(worker, chi.URLParam(r, "taskID")); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (c *Controller) SubmitResult(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskID")
 	var result TaskResult

@@ -24,10 +24,8 @@ func main() {
 	engine := &decisionengine.DecisionEngineData{
 		ConcurrencyLimit: 4, // Max 4 concurrent tasks
 		Threshold: telemetry.UsageStats{
-			SystemCPUUsage:     80.0, // Maintain system CPU usage below 80%
-			SystemMemoryUsage:  80.0, // Maintain system RAM usage below 80%
-			ProcessCPUUsage:    60.0, // Limit worker container CPU to 60%
-			ProcessMemoryUsage: 60.0, // Limit worker container Memory to 60%
+			SystemCPUUsage:    80.0, // Maintain system CPU usage below 80%
+			SystemMemoryUsage: 80.0, // Maintain system RAM usage below 80%
 		},
 	}
 

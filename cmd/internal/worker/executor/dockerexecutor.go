@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"time"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
@@ -20,6 +21,7 @@ func NewDockerExecutor() (*DockerExecutor, error) {
 	if err != nil {
 		return nil, err
 	}
+	cli.NegotiateAPIVersion(context.Background())
 	return &DockerExecutor{cli}, nil
 }
 
@@ -55,8 +57,8 @@ func (d *DockerExecutor) Execute(ctx context.Context, task Task) (Result, error)
 		},
 		&container.HostConfig{
 			Resources: container.Resources{
-				Memory:   int64(task.ResourceRequirement.RequiredSystemMemory),
-				NanoCPUs: int64(task.ResourceRequirement.RequiredSystemCPU * 1e9),
+				Memory:   int64(task.ResourceRequirement.Memory()),
+				NanoCPUs: int64(task.ResourceRequirement.CPU() * 1e9),
 			},
 		},
 		nil, nil, "",
@@ -66,7 +68,11 @@ func (d *DockerExecutor) Execute(ctx context.Context, task Task) (Result, error)
 	}
 
 	// Cleanup
-	defer d.cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = d.cli.ContainerRemove(cleanup, resp.ID, container.RemoveOptions{Force: true})
+	}()
 
 	// Start the container
 	err = d.cli.ContainerStart(ctx, resp.ID, container.StartOptions{})

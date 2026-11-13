@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
+	"math"
 	"math/rand"
 	"net/http"
+	"sync"
 	"time"
 
 	decisionengine "github.com/drumilbhati/swarm/cmd/internal/worker/decision_engine"
@@ -14,11 +17,22 @@ import (
 	"github.com/drumilbhati/swarm/cmd/internal/worker/telemetry"
 )
 
+const (
+	colorReset  = "\033[0m"
+	colorCyan   = "\033[1;36m" // Bold Cyan: task received from coordinator
+	colorGreen  = "\033[1;32m" // Bold Green: task result sent to coordinator
+	colorYellow = "\033[1;33m" // Bold Yellow: worker headroom
+)
+
 type Connection struct {
-	coordinatorURLs []string // Changed to slice of URLs for work stealing
-	httpClient      *http.Client
-	pollInterval    time.Duration
-	failCount       int
+	coordinatorURLs    []string // Changed to slice of URLs for work stealing
+	httpClient         *http.Client
+	pollInterval       time.Duration
+	failCount          int
+	logMu              sync.Mutex
+	lastHeadroomLog    time.Time
+	claimedCoordinator string
+	pendingRelease     string
 
 	telemetry telemetry.Telemetry
 	decision  *decisionengine.DecisionEngineData
@@ -26,6 +40,10 @@ type Connection struct {
 }
 
 type Headroom struct {
+	CapacityVersion        int     `json:"capacity_version,omitempty"`
+	AvailableCPUCores      float64 `json:"available_cpu_cores"`
+	AvailableMemoryBytes   float64 `json:"available_memory_bytes"`
+	AvailableTaskSlots     int64   `json:"available_task_slots"`
 	AvailableSystemCPU     float64 `json:"available_system_cpu"`
 	AvailableSystemMemory  float64 `json:"available_system_memory"` // in bytes
 	AvailableProcessCPU    float64 `json:"available_process_cpu"`
@@ -33,11 +51,15 @@ type Headroom struct {
 }
 
 func (c *Connection) reportResult(ctx context.Context, taskID string, result executor.Result) error {
+	return c.reportResultTo(ctx, taskID, result, c.coordinatorURLs)
+}
+
+func (c *Connection) reportResultTo(ctx context.Context, taskID string, result executor.Result, coordinators []string) error {
 	body, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}
-	for _, base := range c.coordinatorURLs {
+	for _, base := range coordinators {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/tasks/%s/result", base, taskID), bytes.NewReader(body))
 		if err != nil {
 			continue
@@ -49,6 +71,8 @@ func (c *Connection) reportResult(ctx context.Context, taskID string, result exe
 		}
 		resp.Body.Close()
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			log.Printf("%s[RESULT SENT] Successfully sent result for task %s to coordinator %s%s",
+				colorGreen, taskID, base, colorReset)
 			return nil
 		}
 	}
@@ -110,6 +134,13 @@ func (c *Connection) heartbeatLoop(ctx context.Context, cancel context.CancelFun
 }
 
 func (c *Connection) pollAndSubmit(ctx context.Context) {
+	if c.pendingRelease != "" {
+		if err := c.releaseTask(ctx, c.pendingRelease); err != nil {
+			log.Printf("Task release pending: %v", err)
+			return
+		}
+		c.pendingRelease = ""
+	}
 	stats, err := c.telemetry.GetUsage()
 	if err != nil {
 		fmt.Printf("Telemetry error: %v\n", err)
@@ -117,6 +148,9 @@ func (c *Connection) pollAndSubmit(ctx context.Context) {
 	}
 
 	headroom := c.calculateHeadroom(stats)
+	if headroom.AvailableTaskSlots == 0 {
+		return
+	}
 
 	task, found, err := c.pollCoordinator(ctx, headroom)
 	if err != nil {
@@ -127,46 +161,61 @@ func (c *Connection) pollAndSubmit(ctx context.Context) {
 		return
 	}
 
-	accepted := c.decision.Submit(task, c.exec, func(result executor.Result, err error) {
-		if reportErr := c.reportResult(context.Background(), task.ID, result); reportErr != nil {
-			fmt.Printf("Result report failed for %s: %v\\n", task.ID, reportErr)
+	// Refresh measured headroom after the request, then reserve atomically.
+	fresh, refreshErr := c.telemetry.GetUsage()
+	if refreshErr == nil {
+		c.decision.UpdateTelemetry(fresh)
+	}
+	owner := c.claimedCoordinator
+	accepted := refreshErr == nil && c.decision.SubmitContext(ctx, task, c.exec, func(result executor.Result, err error) {
+		if reportErr := c.reportResultTo(context.Background(), task.ID, result, []string{owner}); reportErr != nil {
+			log.Printf("Result report failed for %s: %v", task.ID, reportErr)
 		}
 	})
 	if !accepted {
-		fmt.Printf("Error: Task submission failed\n")
+		c.pendingRelease = task.ID
+		if err := c.releaseTask(ctx, task.ID); err != nil {
+			log.Printf("Task release pending: %v", err)
+		} else {
+			c.pendingRelease = ""
+		}
 	}
 }
 
+func (c *Connection) releaseTask(ctx context.Context, id string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/tasks/%s/release", c.claimedCoordinator, id), nil)
+	if err != nil {
+		return err
+	}
+	worker, err := workerID()
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Worker-ID", worker)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("release task %s: HTTP %d", id, resp.StatusCode)
+	}
+	return nil
+}
+
 func (c *Connection) calculateHeadroom(stats telemetry.UsageStats) Headroom {
-	thresholds := c.decision.Threshold
-
-	var availableCPU float64
-	if thresholds.SystemCPUUsage > 0 {
-		availableCPU = thresholds.SystemCPUUsage - stats.SystemCPUUsage
-	}
-
-	var availableMemory float64
-	if thresholds.SystemMemoryUsage > 0 {
-		freePercent := thresholds.SystemMemoryUsage - stats.SystemMemoryUsage
-		availableMemory = (stats.TotalSystemMemory * freePercent) / 100.0
-	}
-
-	var availableProcessCPU float64
-	if thresholds.ProcessCPUUsage > 0 {
-		availableProcessCPU = thresholds.ProcessCPUUsage - stats.ProcessCPUUsage
-	}
-
-	var availableProcessMemory float64
-	if thresholds.ProcessMemoryUsage > 0 {
-		freePercent := thresholds.ProcessMemoryUsage - stats.ProcessMemoryUsage
-		availableProcessMemory = (stats.TotalSystemMemory * freePercent) / 100.0
-	}
+	c.decision.UpdateTelemetry(stats)
+	capacity := c.decision.Capacity()
 
 	return Headroom{
-		AvailableSystemCPU:     availableCPU,
-		AvailableSystemMemory:  availableMemory,
-		AvailableProcessCPU:    availableProcessCPU,
-		AvailableProcessMemory: availableProcessMemory,
+		CapacityVersion:        1,
+		AvailableCPUCores:      capacity.CPUCores,
+		AvailableMemoryBytes:   capacity.MemoryBytes,
+		AvailableTaskSlots:     capacity.Slots,
+		AvailableSystemCPU:     math.Max(0, (100-stats.SystemCPUUsage)*stats.TotalCPUCores/100),
+		AvailableSystemMemory:  math.Max(0, stats.AvailableSystemMemory),
+		AvailableProcessCPU:    capacity.CPUCores,
+		AvailableProcessMemory: capacity.MemoryBytes,
 	}
 }
 
@@ -189,12 +238,35 @@ func (c *Connection) pollCoordinator(ctx context.Context, headroom Headroom) (ex
 		targetIdx := (offset + i) % n
 		coordURL := c.coordinatorURLs[targetIdx]
 
+		c.logMu.Lock()
+		if time.Since(c.lastHeadroomLog) >= 10*time.Second {
+			log.Printf("%s[HEADROOM] %s | System: CPU %.2f cores, RAM %.1f MiB (%.0f B) | Worker: CPU %.2f cores, RAM %.1f MiB (%.0f B), slots %d%s",
+				colorYellow,
+				coordURL,
+				headroom.AvailableSystemCPU,
+				headroom.AvailableSystemMemory/(1024*1024),
+				headroom.AvailableSystemMemory,
+				headroom.AvailableCPUCores,
+				headroom.AvailableMemoryBytes/(1024*1024),
+				headroom.AvailableMemoryBytes,
+				headroom.AvailableTaskSlots,
+				colorReset,
+			)
+			c.lastHeadroomLog = time.Now()
+		}
+		c.logMu.Unlock()
+
 		url := fmt.Sprintf("%s/tasks/poll", coordURL)
 		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonBytes))
 		if err != nil {
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
+		id, idErr := workerID()
+		if idErr != nil {
+			return executor.Task{}, false, idErr
+		}
+		req.Header.Set("X-Worker-ID", id)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
@@ -219,6 +291,9 @@ func (c *Connection) pollCoordinator(ctx context.Context, headroom Headroom) (ex
 		}
 
 		// Task successfully claimed!
+		c.claimedCoordinator = coordURL
+		log.Printf("%s[TASK RECEIVED] Received task %s (image: %s) from coordinator %s%s",
+			colorCyan, task.ID, task.Image, coordURL, colorReset)
 		return task, true, nil
 	}
 

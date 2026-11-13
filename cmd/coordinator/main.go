@@ -26,6 +26,7 @@ func main() {
 
 	r.Post("/tasks", c.SubmitTask)
 	r.Post("/tasks/{taskID}/result", c.SubmitResult)
+	r.Post("/tasks/{taskID}/release", c.ReleaseTask)
 	r.Get("/tasks/{taskID}/result", c.GetResult)
 	r.Post("/tasks/poll", c.MatchTask)
 	r.Post("/heartbeat", c.ReceiveHeartBeat)
